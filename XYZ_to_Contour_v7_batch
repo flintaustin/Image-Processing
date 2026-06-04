@@ -1,0 +1,303 @@
+import arcpy
+import os
+
+# =========================================================
+# HELPER FUNCTION
+# =========================================================
+def create_param(name, disp, dtype, ptype="Required", dir="Input", flt=None, dep=None, val=None):
+    p = arcpy.Parameter(displayName=disp, name=name, datatype=dtype, parameterType=ptype, direction=dir)
+    if flt: p.filter.list = flt
+    if dep: p.parameterDependencies = dep
+    if val is not None: p.value = val
+    return p
+
+# =========================================================
+# TOOLBOX DEFINITION
+# =========================================================
+class Toolbox(object):
+    def __init__(self):
+        self.label = "XYZ & LWRP Master Workflow"
+        self.alias = "XYZLWRPMaster"
+        # The 4 distinct, fully decoupled steps
+        self.tools = [
+            Step0_GenerateMasterLWRP,
+            Step1_BatchXYZtoSurvey,
+            Step2_MosaicAndApplyMath,
+            Step3_ExtractMasterFeatures
+        ]
+
+# =========================================================
+# TOOL 0: Generate Master LWRP Raster
+# =========================================================
+class Step0_GenerateMasterLWRP(object):
+    def __init__(self):
+        self.label = "Step 0: Generate Master LWRP Raster"
+        self.description = "Interpolates the entire river's LWRP points into a single Master Raster, locked to your chosen Coordinate System."
+        self.canRunInBackground = False
+
+    def getParameterInfo(self):
+        return [
+            create_param("in_lwrp", "LWRP Point Features", "GPFeatureLayer", flt=["Point"]),
+            create_param("z_fld", "LWRP Z Value Field", "Field", dep=["in_lwrp"], flt=["Short", "Long", "Float", "Double"], val="LWRP_Values"),
+            create_param("sr", "Projected Coordinate System", "GPSpatialReference"),
+            create_param("cell", "Processing Cell Size", "GPDouble", val=50.0),
+            create_param("out_ras", "Output Master LWRP Raster", "DERasterDataset", dir="Output")
+        ]
+
+    def updateParameters(self, parameters): pass
+    def updateMessages(self, parameters): pass
+
+    def execute(self, parameters, messages):
+        arcpy.env.overwriteOutput = True
+        
+        in_lwrp = parameters[0].valueAsText
+        z_fld = parameters[1].valueAsText
+        spatial_ref = parameters[2].value
+        cell_size = parameters[3].value
+        out_ras = parameters[4].valueAsText
+
+        # Force alignment to match the Survey Rasters
+        if spatial_ref:
+            arcpy.env.outputCoordinateSystem = spatial_ref
+
+        arcpy.CheckOutExtension("Spatial")
+        try:
+            messages.addMessage(f"Interpolating Master LWRP Raster using {z_fld}...")
+            idw_master_obj = arcpy.sa.Idw(in_lwrp, z_fld, cell_size)
+            idw_master_obj.save(out_ras)
+            messages.addMessage("Master LWRP Raster generated successfully!")
+        except Exception as e:
+            messages.addErrorMessage(f"Failed to generate LWRP Raster: {str(e)}")
+        finally:
+            arcpy.CheckInExtension("Spatial")
+
+# =========================================================
+# TOOL 1: Batch Process XYZ to Survey Rasters
+# =========================================================
+class Step1_BatchXYZtoSurvey(object):
+    def __init__(self):
+        self.label = "Step 1: Batch XYZ to Survey Rasters"
+        self.description = "Loops through a folder of XYZ files, converts them to individual POINT files, and generates Survey Rasters."
+        self.canRunInBackground = False
+
+    def getParameterInfo(self):
+        return [
+            create_param("in_folder", "Input Folder (Containing XYZ files)", "DEFolder"),
+            create_param("sr", "Projected Coordinate System", "GPSpatialReference"),
+            create_param("cell", "Processing Cell Size", "GPDouble", val=50.0),
+            create_param("out_gdb", "Output Geodatabase", "DEWorkspace")
+        ]
+
+    def updateParameters(self, parameters): pass
+    def updateMessages(self, parameters): pass
+
+    def execute(self, parameters, messages):
+        arcpy.env.overwriteOutput = True
+        
+        in_folder = parameters[0].valueAsText
+        spatial_ref = parameters[1].value
+        cell_size = parameters[2].value
+        out_gdb = parameters[3].valueAsText
+
+        if spatial_ref:
+            arcpy.env.outputCoordinateSystem = spatial_ref
+
+        valid_extensions = ('.xyz', '.txt', '.csv')
+        file_list = [f for f in os.listdir(in_folder) if f.lower().endswith(valid_extensions)]
+
+        if not file_list:
+            messages.addErrorMessage(f"No valid XYZ files found in {in_folder}")
+            return
+
+        arcpy.CheckOutExtension("3D")
+        arcpy.CheckOutExtension("Spatial")
+
+        for file in file_list:
+            messages.addMessage(f"\n--- PROCESSING: {file} ---")
+            
+            base_name = os.path.splitext(file)[0]
+            if base_name[0].isdigit():
+                safe_name = f"Mile_{base_name}"
+            else:
+                safe_name = base_name
+            
+            safe_name = safe_name.replace(".", "_").replace("-", "_")
+
+            xyz_path = os.path.join(in_folder, file)
+            pts_fc = os.path.join(out_gdb, f"{safe_name}_Pts")
+            survey_ras = os.path.join(out_gdb, f"{safe_name}_SurveyRas")
+
+            try:
+                # 1. XYZ to Points (Using POINT so each elevation is distinct)
+                messages.addMessage(f"[{safe_name}] Converting XYZ to Points...")
+                arcpy.ddd.ASCII3DToFeatureClass(xyz_path, "XYZ", pts_fc, "POINT", 1, spatial_ref, cell_size, "DECIMAL_POINT")
+
+                # 2. IDW Interpolation using the native "Shape" field
+                messages.addMessage(f"[{safe_name}] Interpolating Survey Raster using 'Shape'...")
+                idw_survey_obj = arcpy.sa.Idw(pts_fc, "Shape", cell_size)
+                idw_survey_obj.save(survey_ras)
+
+            except Exception as e:
+                messages.addWarningMessage(f"[{safe_name}] FAILED and skipped. Reason: {str(e)}")
+
+        messages.addMessage("\nSTEP 1 COMPLETE!")
+        arcpy.CheckInExtension("3D")
+        arcpy.CheckInExtension("Spatial")
+
+# =========================================================
+# TOOL 2: Mosaic Survey Rasters & Apply LWRP Math
+# =========================================================
+class Step2_MosaicAndApplyMath(object):
+    def __init__(self):
+        self.label = "Step 2: Mosaic & Apply LWRP Math"
+        self.description = "Merges all Survey Rasters into one continuous river surface, then subtracts the Master LWRP raster."
+        self.canRunInBackground = False
+
+    def getParameterInfo(self):
+        return [
+            create_param("in_gdb", "Input Geodatabase (Containing individual Survey Rasters)", "DEWorkspace"),
+            create_param("in_master_lwrp", "Master 'Whole River' LWRP Raster", "GPRasterLayer"),
+            create_param("out_gdb", "Output Geodatabase", "DEWorkspace"),
+            create_param("out_survey_name", "Output Merged Survey Raster Name", "GPString", val="Master_SurveyRaster"),
+            create_param("out_depth_name", "Output Master True Depth Raster Name", "GPString", val="Master_TrueDepth")
+        ]
+
+    def updateParameters(self, parameters): pass
+    def updateMessages(self, parameters): pass
+
+    def execute(self, parameters, messages):
+        arcpy.env.overwriteOutput = True
+        
+        in_gdb = parameters[0].valueAsText
+        in_master_lwrp = parameters[1].valueAsText
+        out_gdb = parameters[2].valueAsText
+        out_survey_name = parameters[3].valueAsText
+        out_depth_name = parameters[4].valueAsText
+
+        arcpy.CheckOutExtension("Spatial")
+        arcpy.env.workspace = in_gdb
+        
+        # 1. Grab all individual survey rasters
+        survey_rasters = arcpy.ListRasters("*_SurveyRas")
+
+        if not survey_rasters:
+            messages.addErrorMessage("No rasters ending in '_SurveyRas' were found in the input Geodatabase.")
+            return
+
+        # Create full paths for the Mosaic tool
+        raster_paths = [os.path.join(in_gdb, r) for r in survey_rasters]
+        
+        try:
+            # 2. Mosaic them together into one massive raster
+            messages.addMessage(f"Mosaicking {len(raster_paths)} rasters into a continuous surface. This may take a minute...")
+            arcpy.management.MosaicToNewRaster(
+                input_rasters=raster_paths, 
+                output_location=out_gdb, 
+                raster_dataset_name_with_extension=out_survey_name, 
+                pixel_type="32_BIT_FLOAT", 
+                number_of_bands=1
+            )
+            
+            master_survey_path = os.path.join(out_gdb, out_survey_name)
+            master_depth_path = os.path.join(out_gdb, out_depth_name)
+
+            # 3. Apply the Raster Math exactly once
+            messages.addMessage("Executing Minus calculation (Master Survey - Master LWRP)...")
+            
+            # Lock environments to the new Master Survey
+            arcpy.env.extent = master_survey_path
+            arcpy.env.cellSize = master_survey_path
+            arcpy.env.snapRaster = master_survey_path
+            
+            depth_surface = arcpy.sa.Minus(master_survey_path, in_master_lwrp)
+            depth_surface.save(master_depth_path)
+
+        except arcpy.ExecuteError:
+            messages.addErrorMessage(arcpy.GetMessages(2))
+        except Exception as e:
+            messages.addErrorMessage(str(e))
+        finally:
+            arcpy.env.extent = None
+            arcpy.env.cellSize = None
+            arcpy.env.snapRaster = None
+            arcpy.CheckInExtension("Spatial")
+
+        messages.addMessage("\nSTEP 2 COMPLETE!")
+
+# =========================================================
+# TOOL 3: Extract Master Contours & Polygons
+# =========================================================
+class Step3_ExtractMasterFeatures(object):
+    def __init__(self):
+        self.label = "Step 3: Extract Master Features"
+        self.description = "Takes a single Master True Depth raster and extracts river-wide contours and 0-ft polygons using 3D Analyst."
+        self.canRunInBackground = False
+
+    def getParameterInfo(self):
+        return [
+            create_param("in_master_depth", "Master True Depth Raster", "GPRasterLayer"),
+            create_param("interval", "Contour Interval", "GPDouble", val=2.0),
+            create_param("in_mask", "River Boundary Shapefile (Optional Mask)", "GPFeatureLayer", ptype="Optional", flt=["Polygon"]),
+            create_param("out_gdb", "Output Geodatabase", "DEWorkspace"),
+            create_param("base_name", "Base Name for Output Features", "GPString", val="Master_River")
+        ]
+
+    def updateParameters(self, parameters): pass
+    def updateMessages(self, parameters): pass
+
+    def execute(self, parameters, messages):
+        arcpy.env.overwriteOutput = True
+        
+        in_master_depth = parameters[0].valueAsText
+        interval = parameters[1].value
+        in_mask = parameters[2].valueAsText
+        out_gdb = parameters[3].valueAsText
+        base_name = parameters[4].valueAsText
+
+        # Check out BOTH extensions needed for this step
+        arcpy.CheckOutExtension("Spatial")
+        arcpy.CheckOutExtension("3D")
+
+        if in_mask:
+            messages.addMessage(f"Applying boundary mask: {in_mask}")
+            arcpy.env.mask = in_mask
+
+        out_contours = os.path.join(out_gdb, f"{base_name}_Contours")
+        out_zero = os.path.join(out_gdb, f"{base_name}_ZeroLine")
+        out_poly = os.path.join(out_gdb, f"{base_name}_Boundary")
+
+        messages.addMessage("Extracting river-wide Contours and Polygons...")
+        
+        try:
+            # SWITCHED TO 3D ANALYST
+            messages.addMessage("Generating Standard Contours (using 3D Analyst)...")
+            arcpy.ddd.Contour(in_master_depth, out_contours, interval, 0, 1)
+        except Exception as e:
+            messages.addWarningMessage(f"Skipped standard contours. Reason: {str(e)}")
+        
+        try:
+            # SWITCHED TO 3D ANALYST
+            messages.addMessage("Generating Isolated 0-ft Contour (using 3D Analyst)...")
+            arcpy.ddd.ContourList(in_master_depth, out_zero, [0])
+        except Exception as e:
+            messages.addWarningMessage(f"Skipped 0-ft Contour. Reason: {str(e)}")
+        
+        try:
+            messages.addMessage("Generating 0-ft Polygon Boundary...")
+            math_expression = arcpy.sa.Con(arcpy.sa.Raster(in_master_depth) >= 0, 1)
+            temp_calc = os.path.join(arcpy.env.scratchGDB, "temp_calc")
+            math_expression.save(temp_calc)
+            
+            temp_poly = os.path.join(arcpy.env.scratchGDB, "temp_poly")
+            arcpy.conversion.RasterToPolygon(temp_calc, temp_poly, "SIMPLIFY", "Value")
+            arcpy.conversion.FeatureClassToFeatureClass(temp_poly, out_gdb, os.path.basename(out_poly), "gridcode = 1")
+            
+            arcpy.management.Delete(temp_calc)
+            arcpy.management.Delete(temp_poly)
+        except Exception as e:
+            messages.addWarningMessage(f"Skipped 0-ft Polygon. Reason: {str(e)}")
+
+        messages.addMessage("\nSTEP 3 COMPLETE!")
+        arcpy.env.mask = None
+        arcpy.CheckInExtension("Spatial")
+        arcpy.CheckInExtension("3D")
